@@ -1,0 +1,345 @@
+pid, _ = require_creds()
+        data = await shopee_public_post("/api/v2/auth/access_token/get", {
+            "shop_id": t.shop_id, "refresh_token": dec(t.refresh_token), "partner_id": pid})
+        t.access_token = enc(data["access_token"])
+        t.refresh_token = enc(data["refresh_token"])
+        t.expires_at = time.time() + data.get("expire_in", 14400)
+        await db.shopee_tokens.update_one({"key": "main"}, {"$set": {
+            "access_token": t.access_token, "refresh_token": t.refresh_token, "expires_at": t.expires_at}})
+    return t
+
+
+async def shopee_shop_request(method: str, path: str, params: dict = None, json: dict = None) -> dict:
+    t = await get_token()
+    pid, _ = require_creds()
+    token = dec(t.access_token)
+    ts = int(time.time())
+    q: dict[str, Any] = {"partner_id": pid, "timestamp": ts, "access_token": token,
+                         "shop_id": t.shop_id, "sign": sign(path, ts, token, t.shop_id)}
+    if params:
+        q.update(params)
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.request(method, SHOPEE_HOST + path, params=q, json=json)
+    data = r.json()
+    if r.status_code >= 400 or data.get("error"):
+        raise HTTPException(502, f"Shopee: {data.get('message') or data.get('error') or r.status_code}")
+    return data
+
+
+async def shopee_update_price(item_id: int, price: float):
+    data = await shopee_shop_request("POST", "/api/v2/product/update_price", json={
+        "item_id": item_id, "price_list": [{"model_id": 0, "original_price": price}]})
+    fails = (data.get("response") or {}).get("failure_list") or []
+    if fails:
+        raise HTTPException(502, f"Shopee recusou o preço: {fails[0].get('failed_reason', 'erro')}")
+    return data
+
+
+# ======================= CONFIGURAÇÕES =======================
+@api.get("/settings")
+async def read_settings():
+    return (await get_settings()).model_dump()
+
+
+@api.put("/settings")
+async def update_settings(body: SettingsIn):
+    await get_settings()
+    await db.settings.update_one({"key": "main"}, {"$set": body.model_dump()})
+    await add_log(f"Configurações atualizadas: margem {body.margin:g}%, taxa {body.platform_fee:g}% + {fmt(body.fixed_fee)}")
+    return (await get_settings()).model_dump()
+
+
+# ======================= PRODUTOS =======================
+@api.get("/products")
+async def list_products():
+    s = await get_settings()
+    docs = await db.products.find().sort("created_at", -1).to_list(2000)
+    return [product_out(Product.from_mongo(d), s) for d in docs]
+
+
+@api.post("/products")
+async def create_product(body: ProductIn):
+    p = Product(**body.model_dump())
+    res = await db.products.insert_one(p.to_mongo())
+    p.id = str(res.inserted_id)
+    return product_out(p, await get_settings())
+
+
+async def find_product(pid: str) -> Product:
+    if not ObjectId.is_valid(pid):
+        raise HTTPException(404, "Produto não encontrado")
+    doc = await db.products.find_one({"_id": ObjectId(pid)})
+    if not doc:
+        raise HTTPException(404, "Produto não encontrado")
+    return Product.from_mongo(doc)
+
+
+@api.put("/products/{pid}")
+async def update_product(pid: str, body: ProductPatch):
+    await find_product(pid)
+    upd = body.model_dump(exclude_none=True)
+    upd["updated_at"] = now()
+    await db.products.update_one({"_id": ObjectId(pid)}, {"$set": upd})
+    return product_out(await find_product(pid), await get_settings())
+
+
+@api.delete("/products/{pid}")
+async def delete_product(pid: str):
+    await find_product(pid)
+    await db.products.delete_one({"_id": ObjectId(pid)})
+    return {"ok": True}
+
+
+@api.post("/products/{pid}/apply")
+async def apply_price(pid: str):
+    p = await find_product(pid)
+    s = await get_settings()
+    if p.cost <= 0:
+        raise HTTPException(400, "Informe o custo do produto primeiro.")
+
+new_price = suggested_price(p.cost, s)
+    if p.shopee_item_id:
+        if p.has_variants:
+            raise HTTPException(400, "Produto com variações: ajuste o preço direto na Shopee.")
+        await shopee_update_price(p.shopee_item_id, new_price)
+    await db.products.update_one({"_id": ObjectId(pid)}, {"$set": {"current_price": new_price, "updated_at": now()}})
+    where = "na Shopee" if p.shopee_item_id else "no app"
+    await add_log(f"Preço de '{p.name}' atualizado {where}: {fmt(p.current_price)} → {fmt(new_price)}", "success")
+    return product_out(await find_product(pid), s)
+
+
+# ======================= ROBÔ (CICLO) =======================
+@api.post("/bot/cycle")
+async def bot_cycle():
+    s = await get_settings()
+    docs = await db.products.find().to_list(2000)
+    checked = alerts = applied = 0
+    for d in docs:
+        p = Product.from_mongo(d)
+        if p.cost <= 0:
+            continue
+        checked += 1
+        sug = suggested_price(p.cost, s)
+        if p.current_price < sug:
+            alerts += 1
+            if s.auto_apply and not p.has_variants:
+                try:
+                    if p.shopee_item_id:
+                        await shopee_update_price(p.shopee_item_id, sug)
+                    await db.products.update_one({"_id": d["_id"]}, {"$set": {"current_price": sug, "updated_at": now()}})
+                    applied += 1
+                    await add_log(f"Auto-ajuste '{p.name}': {fmt(p.current_price)} → {fmt(sug)}", "success")
+                except HTTPException as e:
+                    await add_log(f"Falha ao ajustar '{p.name}': {e.detail}", "error")
+            else:
+                await add_log(f"ALERTA margem baixa '{p.name}': atual {fmt(p.current_price)}, mínimo {fmt(sug)}", "warning")
+    await add_log(f"Ciclo concluído: {checked} verificados, {alerts} alertas, {applied} ajustados")
+    await db.bot_stats.update_one({"key": "main"}, {"$inc": {"cycles": 1, "checks": checked},
+                                                     "$set": {"last_cycle": now()}}, upsert=True)
+    return {"checked": checked, "alerts": alerts, "applied": applied}
+
+
+@api.get("/stats")
+async def stats():
+    s = await get_settings()
+    docs = await db.products.find().to_list(2000)
+    alerts = sum(1 for d in docs if d.get("cost", 0) > 0 and d.get("current_price", 0) < suggested_price(d["cost"], s))
+    st = await db.bot_stats.find_one({"key": "main"}) or {}
+    last = st.get("last_cycle")
+    return {"products": len(docs), "alerts": alerts, "cycles": st.get("cycles", 0),
+            "checks": st.get("checks", 0), "last_cycle": last.isoformat() if last else None}
+
+
+@api.get("/logs")
+async def list_logs(limit: int = Query(80, le=500)):
+    docs = await db.logs.find().sort("created_at", -1).to_list(limit)
+    return [LogEntry.from_mongo(d).model_dump() for d in docs]
+
+
+@api.post("/logs")
+async def create_log(body: dict):
+    msg = str(body.get("message", ""))[:300]
+    level = body.get("level", "info")
+    if not msg or level not in ("info", "success", "warning", "error"):
+        raise HTTPException(400, "Log inválido")
+    await add_log(msg, level)
+    return {"ok": True}
+
+
+@api.delete("/logs")
+async def clear_logs():
+    await db.logs.delete_many({})
+    return {"ok": True}
+
+
+# ======================= COFRE DE CREDENCIAIS =======================
+def creds_out(c: Credentials) -> dict:
+    return {"olx_user": c.olx_user, "olx_has_pass": bool(c.olx_pass),
+            "shopee_user": c.shopee_user, "shopee_has_pass": bool(c.shopee_pass)}
+
+
+@api.get("/credentials")
+async def read_credentials():
+    doc = await db.credentials.find_one({"key": "main"})
+    return creds_out(Credentials.from_mongo(doc) if doc else Credentials())
+
+
+@api.put("/credentials")
+async def save_credentials(body: CredentialsIn):
+    doc = await db.credentials.find_one({"key": "main"})
+
+c = Credentials.from_mongo(doc) if doc else Credentials()
+    if body.olx_user is not None:
+        c.olx_user = body.olx_user.strip()
+    if body.shopee_user is not None:
+        c.shopee_user = body.shopee_user.strip()
+    if body.olx_pass:
+        c.olx_pass = enc(body.olx_pass)
+    if body.shopee_pass:
+        c.shopee_pass = enc(body.shopee_pass)
+    await db.credentials.update_one({"key": "main"}, {"$set": c.to_mongo()}, upsert=True)
+    await add_log("Credenciais salvas com criptografia no cofre", "success")
+    return creds_out(c)
+
+
+@api.delete("/credentials/{platform}")
+async def clear_credentials(platform: str):
+    if platform not in ("olx", "shopee"):
+        raise HTTPException(404, "Plataforma inválida")
+    await db.credentials.update_one({"key": "main"},
+                                    {"$set": {f"{platform}_user": "", f"{platform}_pass": ""}}, upsert=True)
+    return {"ok": True}
+
+
+# ======================= SHOPEE: CONEXÃO + SINCRONIZAÇÃO =======================
+@api.get("/shopee/status")
+async def shopee_status():
+    doc = await db.shopee_tokens.find_one({"key": "main"})
+    return {"configured": shopee_creds() is not None, "connected": bool(doc),
+            "shop_id": doc["shop_id"] if doc else None,
+            "connected_at": doc["connected_at"].isoformat() if doc else None}
+
+
+@api.get("/shopee/authorize")
+async def shopee_authorize(redirect: str):
+    """Retorna o link para autorizar sua loja. 'redirect' = https://SEU_SERVIDOR/api/shopee/callback"""
+    path = "/api/v2/shop/auth_partner"
+    q = public_params(path)
+    q["redirect"] = redirect
+    return {"authorization_url": f"{SHOPEE_AUTH_HOST}{path}?{urlencode(q)}"}
+
+
+def html_page(title: str, msg: str) -> HTMLResponse:
+    return HTMLResponse(f"""<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="background:#0B0D10;color:#F1F3F5;font-family:sans-serif;padding:32px;text-align:center">
+<h2 style="color:#EE4D2D">{title}</h2><p>{msg}</p><p>Pode fechar esta janela.</p></body></html>""")
+
+
+@api.get("/shopee/callback")
+async def shopee_callback(code: Optional[str] = None, shop_id: Optional[int] = None):
+    if not code or not shop_id:
+        return html_page("Falha na autorização", "A Shopee não retornou o código da loja.")
+    pid, _ = require_creds()
+    try:
+        data = await shopee_public_post("/api/v2/auth/token/get",
+                                        {"code": code, "shop_id": shop_id, "partner_id": pid})
+    except HTTPException as e:
+        return html_page("Falha na autorização", str(e.detail))
+    t = ShopeeToken(shop_id=shop_id, access_token=enc(data["access_token"]),
+                    refresh_token=enc(data["refresh_token"]),
+                    expires_at=time.time() + data.get("expire_in", 14400))
+    await db.shopee_tokens.update_one({"key": "main"}, {"$set": t.to_mongo()}, upsert=True)
+    await add_log(f"Loja Shopee {shop_id} conectada com sucesso", "success")
+    return html_page("Loja conectada!", f"Sua loja Shopee ({shop_id}) foi conectada ao robô.")
+
+
+@api.delete("/shopee/connection")
+async def shopee_disconnect():
+    await db.shopee_tokens.delete_many({})
+    await add_log("Loja Shopee desconectada")
+    return {"ok": True}
+
+
+@api.post("/shopee/sync")
+async def shopee_sync():
+    ids: List[int] = []
+    offset = 0
+    while True:
+        data = await shopee_shop_request("GET", "/api/v2/product/get_item_list",
+                                         params={"offset": offset, "page_size": 100, "item_status": "NORMAL"})
+        resp = data.get("response") or {}
+        ids += [i["item_id"] for i in resp.get("item") or []]
+        if not resp.get("has_next_page"):
+            break
+        offset = resp.get("next_offset", offset + 100)
+    created = updated = 0
+    for i in range(0, len(ids), 50):
+
+batch = ids[i:i + 50]
+        info = await shopee_shop_request("GET", "/api/v2/product/get_item_base_info",
+                                         params={"item_id_list": ",".join(map(str, batch))})
+        for it in (info.get("response") or {}).get("item_list") or []:
+            pi = it.get("price_info") or []
+            price = float(pi[0].get("original_price", 0)) if pi else 0.0
+            fields = {"name": it.get("item_name", f"Item {it['item_id']}"), "current_price": price,
+                      "has_variants": bool(it.get("has_model")), "source": "shopee", "updated_at": now()}
+            res = await db.products.update_one({"shopee_item_id": it["item_id"]}, {"$set": fields})
+            if res.matched_count:
+                updated += 1
+            else:
+                await db.products.insert_one(Product(shopee_item_id=it["item_id"], **fields).to_mongo())
+                created += 1
+    await add_log(f"Sincronização Shopee: {created} novos, {updated} atualizados", "success")
+    return {"created": created, "updated": updated, "total": len(ids)}
+
+
+app.include_router(api)
+app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"],
+                   allow_methods=["*"], allow_headers=["*"])
+
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
+
+---
+
+## 5. Como rodar
+
+1. Instale o **Python 3.10 ou mais novo** e o **MongoDB**. O MongoDB pode ser local ou gratuito no MongoDB Atlas; nesse caso, troque o `MONGO_URL` no `.env`.
+2. No terminal, dentro da pasta:
+   
+bash
+   pip install -r requirements.txt
+   python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+  
+   Cole a chave que aparecer em `ENCRYPTION_KEY` no `.env`.
+3. Inicie:
+   
+bash
+   uvicorn server:app --host 0.0.0.0 --port 8001
+   `
+4. Abra `http://localhost:8001/docs` para testar todas as funções direto no navegador.
+
+## 6. Como usar o robô
+
+- Ver e mudar as regras de preço: `GET` e `PUT /api/settings`. O padrão é 30% de lucro e taxa de 14% + R$ 3,00.
+- Cadastrar um produto: `POST /api/products` com `{"name": "Fone", "cost": 50, "current_price": 55}`.
+- Rodar uma checagem: `POST /api/bot/cycle`. Para rodar sozinho, chame essa rota a cada 10 segundos (pelo app ou com um agendador).
+- Ver o histórico: `GET /api/logs`.
+- Conectar a Shopee:
+  1. Preencha `SHOPEE_PARTNER_ID` e `SHOPEE_PARTNER_KEY` no `.env`.
+  2. Chame `GET /api/shopee/authorize?redirect=https://SEU_SERVIDOR/api/shopee/callback` e abra o link que voltar.
+  3. Depois chame `POST /api/shopee/sync` para trazer seus produtos.
+
+Exemplo: um produto com custo de R$ 50,00 deve ser vendido por pelo menos (50 + 15 + 3) ÷ 0,86 = R$ 79,07.
+
+## Limitações importantes
+
+- A Shopee só funciona com a sua conta de desenvolvedor. Sem o Partner ID e o Partner Key, cadastrados em open.shopee.com com o app aprovado, a conexão não funciona. A Shopee também precisa acessar o endereço `/api/shopee/callback`, então o servidor tem que estar na internet com HTTPS; no `localhost` não dá.
+- A OLX não tem API pública para chat ou anúncios. O código só guarda o login criptografado; não tem como automatizar a OLX de forma oficial.
+- Produtos com variações (cor, tamanho) não têm o preço alterado pelo robô; ajuste esses direto na Shopee.
+- O robô não roda sozinho em segundo plano. Ele só faz uma checagem quando alguém chama `/api/bot/cycle`.
+- Qualquer pessoa que acessar o endereço do servidor pode usar o robô. O código não tem senha de acesso, então não deixe o servidor público sem proteger antes.
+
+O app de celular (telas Painel, Produtos, Lucro e Contas) também ficou escrito no projeto, mas ainda não foi aberto nem testado.
