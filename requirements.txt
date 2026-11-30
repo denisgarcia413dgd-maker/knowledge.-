@@ -3,3 +3,11 @@ uvicorn>=0.30
 openai>=1.60
 httpx>=0.27
 python-dotenv>=1.0
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+motor==3.7.1
+pymongo==4.10.1
+httpx==0.28.1
+cryptography==43.0.1
+python-dotenv==1.0.1
+pydantic==2.9.2
