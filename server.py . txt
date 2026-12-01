@@ -1,0 +1,88 @@
+
+import os
+import json
+from datetime import datetime
+
+class ServidorRoboDropship:
+    def init(self):
+        self.arquivo_produtos = "produtos.json"
+        self.arquivo_vendas = "vendas.json"
+        self.taxa_plataforma = 0.14 # Taxa padrão de 14% (mude se precisar)
+        self.margem_minima = 0.20 # Margem de lucro de 20%
+        self.inicializar_arquivos()
+
+    def inicializar_arquivos(self):
+        """Cria os arquivos de banco de dados locais se não existirem"""
+        if not os.path.exists(self.arquivo_produtos):
+            with open(self.arquivo_produtos, "w") as f:
+                json.dump({}, f)
+        if not os.path.exists(self.arquivo_vendas):
+            with open(self.arquivo_vendas, "w") as f:
+                json.dump([], f)
+
+    def cadastrar_produto(self, id_prod, nome, preco_custo):
+        """Calcula o preço de venda ideal e salva o produto"""
+        # Fórmula: Preço de venda cobrindo a taxa da plataforma e garantindo o lucro líquido
+        lucro_desejado = preco_custo * self.margem_minima
+        preco_venda_sugerido = (preco_custo + lucro_desejado) / (1 - self.taxa_plataforma)
+        preco_venda_sugerido = round(preco_venda_sugerido, 2)
+
+        with open(self.arquivo_produtos, "r+") as f:
+            produtos = json.load(f)
+            produtos[id_prod] = {
+                "nome": nome,
+                "preco_custo": preco_custo,
+                "preco_venda_sugerido": preco_venda_sugerido
+            }
+            f.seek(0)
+            json.dump(produtos, f, indent=4)
+            f.truncate()
+        
+        print(f"📦 {nome} cadastrado! Custo: R$ {preco_custo} | Venda Sugerida: R$ {preco_venda_sugerido}")
+        return preco_venda_sugerido
+
+    def registrar_venda(self, id_prod, quantidade):
+        """Registra a venda e calcula o lucro real líquido na hora (Moeda: R$)"""
+        with open(self.arquivo_produtos, "r") as f:
+            produtos = json.load(f)
+        
+        if id_prod not in map(str, produtos.keys()):
+            print("❌ Produto não encontrado para venda.")
+            return False
+
+        prod = produtos[id_prod]
+        faturamento_bruto = prod["preco_venda_sugerido"] * quantidade
+        custo_total_fornecedor = prod["preco_custo"] * quantity
+        taxas_pagas = faturamento_bruto * self.taxa_plataforma
+        
+        # Lucro Real = Vendas menos custos e menos taxas
+        lucro_liquido = faturamento_bruto - custo_total_fornecedor - taxas_pagas
+        lucro_liquido = round(lucro_liquido, 2)
+
+        venda = {
+            "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "produto": prod["nome"],
+            "quantidade": quantidade,
+            "faturamento_bruto": round(faturamento_bruto, 2),
+            "lucro_liquido": lucro_liquido
+        }
+
+        with open(self.arquivo_vendas, "r+ ") as f:
+            vendas = json.load(f)
+            vendas.append(venda)
+            f.seek(0)
+            json.dump(vendas, f, indent=4)
+        
+        print(f"💰 VENDA REGISTRADA: {quantidade}x {prod['nome']} | Lucro Líquido: R$ {lucro_liquido}")
+        return venda
+
+# --- TESTANDO SEU PROJETO ---
+if name == "main":
+    robo = ServidorRoboDropship()
+    print("🤖 Servidor do Robô Iniciado com Sucesso!")
+    
+    # 1. Simulando o cadastro de um produto vindo do seu fornecedor
+    robo.cadastrar_produto("001", "Relógio Smartwatch", 50.00)
+    
+    # 2. Simulando uma venda realizada automaticamente
+    robo.registrar_venda("001", 1)
