@@ -1,0 +1,6 @@
+MONGO_URL=mongodb://localhost:27017
+DB_NAME=dropship_robo
+ENCRYPTION_KEY=your_secret_key_here
+SHOPEE_PARTNER_ID=your_shopee_partner_id_here
+SHOPEE_PARTNER_KEY=your_shopee_partner_key_here
+SHOPEE_HOST=https://partner.shop
