@@ -1,1 +1,2 @@
-uvicorn server:app --host 0.0.0.0 --port 8001
+python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+http://0.0.0.0
